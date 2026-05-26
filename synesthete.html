@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Synesthete — camera + audio → abstract</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#9fe;font:13px/1.4 ui-monospace,Menlo,monospace;overflow:hidden}
+  #stage{position:fixed;inset:0}
+  #stage canvas{display:block}
+  #hud{position:fixed;left:12px;bottom:12px;padding:10px 12px;background:rgba(0,0,0,.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid #2a4;border-radius:8px;pointer-events:none;min-width:240px;z-index:5}
+  #hud .row{display:flex;align-items:center;gap:8px;margin:3px 0}
+  #hud .label{width:62px;color:#6cf;font-size:11px;text-transform:uppercase;letter-spacing:.08em}
+  #hud .bar{flex:1;height:6px;background:#062;border-radius:3px;overflow:hidden}
+  #hud .bar > div{height:100%;background:linear-gradient(90deg,#0ff,#f0f);width:0;transition:width .05s linear}
+  #hud .hint{color:#6cf;font-size:11px;margin-top:6px}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 50%,#021,#000);cursor:pointer;font-size:28px;letter-spacing:.3em;color:#9fe;z-index:10}
+  #start small{display:block;margin-top:14px;font-size:12px;color:#6cf;letter-spacing:.12em}
+  #toast{position:fixed;top:12px;left:12px;color:#f8a;font-size:12px;z-index:6}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<div id="hud" hidden>
+  <div class="row"><span class="label">bass</span><div class="bar"><div id="b-bass"></div></div></div>
+  <div class="row"><span class="label">mid</span><div class="bar"><div id="b-mid"></div></div></div>
+  <div class="row"><span class="label">high</span><div class="bar"><div id="b-high"></div></div></div>
+  <div class="row"><span class="label">motion</span><div class="bar"><div id="b-mot"></div></div></div>
+  <div class="hint">⌨ 1–8 modes · space = clear · r = reset RD · v = voice</div>
+</div>
+
+<div id="start">▶ &nbsp;TAP TO BEGIN<small>grants camera + mic · headphones recommended</small></div>
+<div id="toast"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+/*
+  SYNESTHETE — camera+audio → abstract generative imagery (browser)
+  ────────────────────────────────────────────────────────────────
+  Architecture (designed for swap-in of real diffusion models later):
+
+    INPUTS                FEATURES               RENDER STAGE
+    ──────                ────────               ────────────
+    getUserMedia(video) → motion + luma + tex →  ┐
+    getUserMedia(audio) → FFT (bass/mid/high) →  ├─► SHADER (this file)
+    SpeechRecognition   → text → seed/hash    →  ┘     │
+                                                       ▼
+                                              [swap point]
+                                              StreamDiffusion / SDXL Turbo /
+                                              AnimateDiff via WebGPU (later)
+
+  The shader stage is one module. Replace the FRAG block (or render rtB through
+  an ONNX/WebGPU diffusion pipeline using the same uniforms as conditioning)
+  and the rest keeps working.
+*/
+(() => {
+  const stage   = document.getElementById('stage');
+  const hud     = document.getElementById('hud');
+  const startEl = document.getElementById('start');
+  const toast   = document.getElementById('toast');
+  const flash = (msg, ms=2200) => { toast.textContent = msg; clearTimeout(flash._t); flash._t = setTimeout(()=>toast.textContent='', ms); };
+
+  let renderer, scene, presentScene, cam, mesh, presentMesh, presentMat;
+  let video, videoTex, audioAnalyser, audioData;
+  let rtA, rtB;
+  let histA, histB, rdA, rdB;
+  let histScene, rdScene, histMat, rdSimMat, initScene;
+  const VW = 640, VH = 360, RDW = 256, RDH = 256, RD_ITERATIONS = 6;
+  let hue = 0, voiceSeed = 0;
+  const motionState = { prev: null, value: 0 };
+
+  startEl.addEventListener('click', begin, { once: true });
+
+  async function begin() {
+    startEl.remove();
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 360, facingMode: 'user' },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      video = document.createElement('video');
+      video.srcObject = media;
+      video.muted = true; video.playsInline = true; video.autoplay = true;
+      await video.play();
+
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AC();
+      const src = audioCtx.createMediaStreamSource(media);
+      audioAnalyser = audioCtx.createAnalyser();
+      audioAnalyser.fftSize = 1024;
+      audioAnalyser.smoothingTimeConstant = 0.75;
+      src.connect(audioAnalyser);
+      audioData = new Uint8Array(audioAnalyser.frequencyBinCount);
+
+      setupGL();
+      hud.hidden = false;
+      window.addEventListener('keydown', onKey);
+      animate();
+    } catch (e) {
+      flash('error: ' + e.message, 6000);
+    }
+  }
+
+  function setupGL() {
+    renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    stage.appendChild(renderer.domElement);
+
+    scene = new THREE.Scene();
+    presentScene = new THREE.Scene();
+    cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    videoTex = new THREE.VideoTexture(video);
+    videoTex.minFilter = THREE.LinearFilter;
+    videoTex.magFilter = THREE.LinearFilter;
+
+    rtA = makeRT(); rtB = makeRT();
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        u_time:   { value: 0 },
+        u_res:    { value: new THREE.Vector2(1, 1) },
+        u_video:  { value: videoTex },
+        u_prev:   { value: rtA.texture },
+        u_bass:   { value: 0 },
+        u_mid:    { value: 0 },
+        u_high:   { value: 0 },
+        u_motion: { value: 0 },
+        u_mode:    { value: 0 },
+        u_hue:     { value: 0 },
+        u_seed:    { value: 0 },
+        u_history: { value: null },
+        u_rd:      { value: null }
+      },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position,1.0); }`,
+      fragmentShader: FRAG
+    });
+    mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+    scene.add(mesh);
+
+    presentMat = new THREE.ShaderMaterial({
+      uniforms: { u_tex: { value: null } },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position,1.0); }`,
+      fragmentShader: `precision highp float; varying vec2 vUv; uniform sampler2D u_tex;
+        void main(){ gl_FragColor = texture2D(u_tex, vUv); }`
+    });
+    presentMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), presentMat);
+    presentScene.add(presentMesh);
+
+    setupSlitScan();
+    setupReactionDiffusion();
+
+    window.addEventListener('resize', resize);
+    resize();
+  }
+
+  function setupSlitScan() {
+    const opts = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
+    histA = new THREE.WebGLRenderTarget(VW, VH, opts);
+    histB = new THREE.WebGLRenderTarget(VW, VH, opts);
+    histMat = new THREE.ShaderMaterial({
+      uniforms: {
+        u_video: { value: videoTex },
+        u_prev:  { value: null },
+        u_res:   { value: new THREE.Vector2(VW, VH) }
+      },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position,1.0); }`,
+      fragmentShader: `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D u_video, u_prev;
+        uniform vec2 u_res;
+        void main(){
+          float row = 1.0 / u_res.y;
+          if (vUv.y > 1.0 - row) {
+            // freshest row at top: sample middle horizontal slit of camera (mirrored)
+            gl_FragColor = texture2D(u_video, vec2(1.0 - vUv.x, 0.5));
+          } else {
+            // shift everything down by 1 row — old content scrolls toward y=0
+            gl_FragColor = texture2D(u_prev, vec2(vUv.x, vUv.y + row));
+          }
+        }
+      `
+    });
+    histScene = new THREE.Scene();
+    histScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), histMat));
+  }
+
+  function setupReactionDiffusion() {
+    const opts = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter };
+    rdA = new THREE.WebGLRenderTarget(RDW, RDH, opts);
+    rdB = new THREE.WebGLRenderTarget(RDW, RDH, opts);
+
+    const initMat = new THREE.ShaderMaterial({
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position,1.0); }`,
+      fragmentShader: `
+        precision highp float;
+        varying vec2 vUv;
+        void main(){
+          float r = fract(sin(dot(vUv * 100.0, vec2(12.9898, 78.233))) * 43758.5453);
+          float b = step(0.985, r) * 0.5;
+          float d = distance(vUv, vec2(0.5));
+          if (d < 0.06) b = 0.5;
+          gl_FragColor = vec4(1.0, b, 0.0, 1.0);
+        }
+      `
+    });
+    initScene = new THREE.Scene();
+    initScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), initMat));
+    resetRD();
+
+    rdSimMat = new THREE.ShaderMaterial({
+      uniforms: {
+        u_state:        { value: null },
+        u_video:        { value: videoTex },
+        u_res:          { value: new THREE.Vector2(RDW, RDH) },
+        u_f:            { value: 0.055 },
+        u_k:            { value: 0.062 },
+        u_seedStrength: { value: 0.4 }
+      },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=vec4(position,1.0); }`,
+      fragmentShader: `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D u_state, u_video;
+        uniform vec2 u_res;
+        uniform float u_f, u_k, u_seedStrength;
+        void main(){
+          vec2 px = 1.0 / u_res;
+          vec4 c = texture2D(u_state, vUv);
+          float A = c.r, B = c.g;
+          vec4 n  = texture2D(u_state, vUv + vec2(0.0,  px.y));
+          vec4 s  = texture2D(u_state, vUv + vec2(0.0, -px.y));
+          vec4 e  = texture2D(u_state, vUv + vec2( px.x, 0.0));
+          vec4 w  = texture2D(u_state, vUv + vec2(-px.x, 0.0));
+          vec4 ne = texture2D(u_state, vUv + vec2( px.x,  px.y));
+          vec4 nw = texture2D(u_state, vUv + vec2(-px.x,  px.y));
+          vec4 se = texture2D(u_state, vUv + vec2( px.x, -px.y));
+          vec4 sw = texture2D(u_state, vUv + vec2(-px.x, -px.y));
+          float lapA = (n.r + s.r + e.r + w.r) * 0.2 + (ne.r + nw.r + se.r + sw.r) * 0.05 - A;
+          float lapB = (n.g + s.g + e.g + w.g) * 0.2 + (ne.g + nw.g + se.g + sw.g) * 0.05 - B;
+          float reaction = A * B * B;
+          float dA = 1.0 * lapA - reaction + u_f * (1.0 - A);
+          float dB = 0.5 * lapB + reaction - (u_k + u_f) * B;
+          float vidL = dot(texture2D(u_video, vec2(1.0 - vUv.x, vUv.y)).rgb, vec3(0.299, 0.587, 0.114));
+          float inject = smoothstep(0.55, 0.95, vidL) * u_seedStrength;
+          A = clamp(A + dA, 0.0, 1.0);
+          B = clamp(B + dB + inject * 0.02, 0.0, 1.0);
+          gl_FragColor = vec4(A, B, 0.0, 1.0);
+        }
+      `
+    });
+    rdScene = new THREE.Scene();
+    rdScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), rdSimMat));
+  }
+
+  function resetRD() {
+    renderer.setRenderTarget(rdA); renderer.render(initScene, cam);
+    renderer.setRenderTarget(rdB); renderer.render(initScene, cam);
+    renderer.setRenderTarget(null);
+  }
+
+  function makeRT() {
+    return new THREE.WebGLRenderTarget(
+      Math.floor(window.innerWidth * 0.6),
+      Math.floor(window.innerHeight * 0.6),
+      { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: THREE.UnsignedByteType }
+    );
+  }
+
+  function resize() {
+    const w = window.innerWidth, h = window.innerHeight;
+    renderer.setSize(w, h);
+    mesh.material.uniforms.u_res.value.set(w, h);
+    rtA.setSize(Math.floor(w * 0.6), Math.floor(h * 0.6));
+    rtB.setSize(Math.floor(w * 0.6), Math.floor(h * 0.6));
+  }
+
+  function onKey(e) {
+    if (e.key >= '1' && e.key <= '8') {
+      const m = +e.key - 1;
+      mesh.material.uniforms.u_mode.value = m;
+      flash('mode ' + (m + 1));
+    } else if (e.key === ' ') {
+      renderer.setRenderTarget(rtA); renderer.clear();
+      renderer.setRenderTarget(rtB); renderer.clear();
+      renderer.setRenderTarget(null);
+      flash('cleared');
+    } else if (e.key === 'r') {
+      resetRD();
+      flash('rd reset');
+    } else if (e.key === 'v') {
+      promptVoice();
+    }
+  }
+
+  function promptVoice() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { flash('voice: this browser has no SpeechRecognition (try Chrome)'); return; }
+    const r = new SR();
+    r.lang = 'en-US'; r.interimResults = false; r.maxAlternatives = 1;
+    flash('🎙 listening…', 4000);
+    r.onresult = ev => {
+      const txt = ev.results[0][0].transcript;
+      voiceSeed = hash(txt);
+      mesh.material.uniforms.u_seed.value = voiceSeed;
+      hue = ((voiceSeed >>> 0) % 1000) / 1000;
+      flash('🎙 ' + txt);
+    };
+    r.onerror = () => flash('voice: mic busy or denied');
+    r.start();
+  }
+
+  function hash(s) { let h = 0; for (let i = 0; i < s.length; i++) { h = ((h << 5) - h) + s.charCodeAt(i); h |= 0; } return h; }
+
+  // ────── motion estimate via luma frame-diff on a downsampled canvas
+  const motionCanvas = document.createElement('canvas');
+  motionCanvas.width = 64; motionCanvas.height = 36;
+  const mctx = motionCanvas.getContext('2d', { willReadFrequently: true });
+  function estimateMotion() {
+    if (!video.videoWidth) return 0;
+    mctx.drawImage(video, 0, 0, 64, 36);
+    const data = mctx.getImageData(0, 0, 64, 36).data;
+    const cur = new Float32Array(64 * 36);
+    for (let i = 0, j = 0; i < data.length; i += 4, j++) cur[j] = (data[i] + data[i+1] + data[i+2]) / 765;
+    let d = 0;
+    if (motionState.prev) for (let i = 0; i < cur.length; i++) d += Math.abs(cur[i] - motionState.prev[i]);
+    motionState.prev = cur;
+    return Math.min(1, d / 200);
+  }
+
+  function audioBands() {
+    audioAnalyser.getByteFrequencyData(audioData);
+    const N = audioData.length;
+    const bEnd = Math.floor(N * 0.06);   // ~0-1.3kHz at 44.1k
+    const mEnd = Math.floor(N * 0.25);   // ~1.3-5.5kHz
+    let b = 0, m = 0, h = 0;
+    for (let i = 0; i < bEnd; i++) b += audioData[i];
+    for (let i = bEnd; i < mEnd; i++) m += audioData[i];
+    for (let i = mEnd; i < N; i++) h += audioData[i];
+    return {
+      bass: b / (bEnd * 255),
+      mid:  m / ((mEnd - bEnd) * 255),
+      high: h / ((N - mEnd) * 255)
+    };
+  }
+
+  const bars = {
+    bass: document.getElementById('b-bass'),
+    mid:  document.getElementById('b-mid'),
+    high: document.getElementById('b-high'),
+    mot:  document.getElementById('b-mot')
+  };
+
+  const t0 = performance.now();
+  function animate() {
+    requestAnimationFrame(animate);
+    const t = (performance.now() - t0) * 0.001;
+    const a = audioBands();
+    const mo = estimateMotion();
+    motionState.value += (mo - motionState.value) * 0.25;
+
+    const u = mesh.material.uniforms;
+    u.u_time.value   = t;
+    u.u_bass.value   = a.bass;
+    u.u_mid.value    = a.mid;
+    u.u_high.value   = a.high;
+    u.u_motion.value = motionState.value;
+    u.u_hue.value    = hue + a.high * 0.1 + t * 0.01;
+
+    bars.bass.style.width = (a.bass * 100) + '%';
+    bars.mid.style.width  = (a.mid * 100) + '%';
+    bars.high.style.width = (a.high * 100) + '%';
+    bars.mot.style.width  = (motionState.value * 100) + '%';
+
+    // pass A: scroll slit-scan history buffer (mode 7 source)
+    histMat.uniforms.u_prev.value = histA.texture;
+    renderer.setRenderTarget(histB);
+    renderer.render(histScene, cam);
+    { const t = histA; histA = histB; histB = t; }
+    u.u_history.value = histA.texture;
+
+    // pass B: reaction-diffusion sim (multiple iterations — pattern evolves continuously)
+    rdSimMat.uniforms.u_seedStrength.value = (u.u_mode.value === 7) ? 1.2 : 0.35;
+    for (let i = 0; i < RD_ITERATIONS; i++) {
+      rdSimMat.uniforms.u_state.value = rdA.texture;
+      renderer.setRenderTarget(rdB);
+      renderer.render(rdScene, cam);
+      const t = rdA; rdA = rdB; rdB = t;
+    }
+    u.u_rd.value = rdA.texture;
+
+    // pass 1: render scene into rtB, sampling rtA as feedback
+    u.u_prev.value = rtA.texture;
+    renderer.setRenderTarget(rtB);
+    renderer.render(scene, cam);
+
+    // pass 2: copy rtB to screen
+    renderer.setRenderTarget(null);
+    presentMat.uniforms.u_tex.value = rtB.texture;
+    renderer.render(presentScene, cam);
+
+    // swap
+    const tmp = rtA; rtA = rtB; rtB = tmp;
+  }
+
+  // ────── fragment shader: feedback + kaleidoscope (5) + slit-scan (6) + reaction-diffusion (7)
+  const FRAG = `
+  precision highp float;
+  varying vec2 vUv;
+  uniform vec2 u_res;
+  uniform float u_time, u_bass, u_mid, u_high, u_motion, u_hue, u_seed;
+  uniform int u_mode;
+  uniform sampler2D u_video, u_prev, u_history, u_rd;
+
+  vec3 hsv2rgb(vec3 c){
+    vec4 K = vec4(1.0, 2.0/3.0, 1.0/3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+  }
+
+  float hash21(vec2 p){
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+  float noise(vec2 p){
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i),               hash21(i + vec2(1,0)), u.x),
+               mix(hash21(i + vec2(0,1)),   hash21(i + vec2(1,1)), u.x), u.y);
+  }
+  float fbm(vec2 p){
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++){ s += a * noise(p); p *= 2.03; a *= 0.5; }
+    return s;
+  }
+
+  void main(){
+    vec2 uv = vUv;
+    vec2 p  = (uv - 0.5) * vec2(u_res.x / u_res.y, 1.0);
+    vec3 outc;
+
+    if (u_mode == 6) {
+      // ── MODE 7 (key 7): SLIT-SCAN — vertical axis = time, horizontal = camera middle row
+      vec3 h = texture2D(u_history, uv).rgb;
+      float hl = dot(h, vec3(0.299, 0.587, 0.114));
+      vec3 tint = hsv2rgb(vec3(u_hue + uv.y * 0.4 + hl * 0.2, 0.75, 1.0));
+      outc = h * tint + vec3(u_bass * u_bass * 0.25);
+      float v = smoothstep(1.3, 0.2, length(p));
+      outc *= v;
+    } else if (u_mode == 7) {
+      // ── MODE 8 (key 8): REACTION–DIFFUSION — Gray-Scott chemistry; body seeds the reaction
+      vec2 cc = texture2D(u_rd, uv).rg;
+      float B = cc.g;
+      float ed = abs(B - texture2D(u_rd, uv + vec2(0.003, 0.0)).g) +
+                 abs(B - texture2D(u_rd, uv + vec2(0.0, 0.003)).g);
+      vec3 base = hsv2rgb(vec3(u_hue + B * 0.5, 0.85, smoothstep(0.05, 0.5, B)));
+      vec3 hi   = hsv2rgb(vec3(u_hue + 0.5, 0.7, 1.0));
+      outc = mix(base, hi, smoothstep(0.0, 0.25, ed));
+      outc += vec3(u_bass * u_bass * 0.2);
+      float v = smoothstep(1.3, 0.2, length(p));
+      outc *= v;
+    } else {
+      // ── MODE 6 (key 6): KALEIDOSCOPE — polar mirror BEFORE sampling
+      if (u_mode == 5) {
+        vec2 cuv = uv - 0.5;
+        float r = length(cuv);
+        float a = atan(cuv.y, cuv.x);
+        float segs = 6.0 + floor(u_high * 6.0 + u_bass * 6.0);
+        float seg = 6.28318 / segs;
+        a = mod(a + u_time * 0.2, seg);
+        a = abs(a - seg * 0.5);
+        uv = vec2(cos(a), sin(a)) * r + 0.5;
+        p  = (uv - 0.5) * vec2(u_res.x / u_res.y, 1.0);
+      }
+
+      // mirrored camera (selfie convention, right-side up)
+      vec3 vid = texture2D(u_video, vec2(1.0 - uv.x, uv.y)).rgb;
+      float luma = dot(vid, vec3(0.299, 0.587, 0.114));
+
+      // domain warp driven by audio + motion + voice seed
+      float warpAmp = 0.10 + u_bass * 0.6 + u_motion * 0.45;
+      vec2 q  = p * 1.5 + vec2(u_time * 0.05, -u_time * 0.03) + u_seed * 0.0001;
+      float n1 = fbm(q + vec2(luma * 2.0));
+      float n2 = fbm(q + n1 + vec2(u_mid * 3.0, u_high * 3.0));
+      vec2 warp = vec2(n1, n2) * warpAmp;
+
+      vec2 fbUv = uv + warp + (vec2(0.5) - uv) * 0.006 * (1.0 + u_bass * 2.0);
+      vec3 prev = texture2D(u_prev, fbUv).rgb;
+
+      float h = u_hue + n2 * 0.3 + luma * 0.1;
+      vec3 color;
+      if (u_mode == 0) {
+        color = hsv2rgb(vec3(h, 0.85, 0.6 + 0.4 * u_high));
+      } else if (u_mode == 1) {
+        color = hsv2rgb(vec3(h + 0.5, 0.15, 0.9)) * (0.35 + luma);
+      } else if (u_mode == 2) {
+        color = vec3(luma) + 0.6 * hsv2rgb(vec3(h, 1.0, u_bass));
+      } else if (u_mode == 3) {
+        float e = abs(luma - fbm(q * 4.0 + u_time * 0.2));
+        color = hsv2rgb(vec3(h, 0.9, smoothstep(0.05, 0.4, e)));
+      } else if (u_mode == 4) {
+        vec3 base = hsv2rgb(vec3(h + n1 * 0.2, 0.4, 1.0));
+        color = mix(base, prev, 0.55);
+      } else { // mode 5 — kaleidoscope plasma
+        color = hsv2rgb(vec3(h + n1 * 0.3, 0.9, 0.5 + 0.5 * (luma + u_high)));
+      }
+
+      color += vec3(u_bass * u_bass * 0.25);
+      float decay = clamp(0.88 - u_motion * 0.15 - u_bass * 0.05, 0.35, 0.95);
+      outc = mix(color, prev, decay);
+      float v = smoothstep(1.25, 0.2, length(p));
+      outc *= v;
+    }
+
+    gl_FragColor = vec4(outc, 1.0);
+  }`;
+})();
+</script>
+</body>
+</html>
